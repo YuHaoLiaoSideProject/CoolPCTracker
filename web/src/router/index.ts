@@ -11,6 +11,7 @@ export const router = createRouter({
     // 懶載入：詳情頁帶 lightweight-charts，動態 import 拆成獨立 chunk，列表頁首屏不背圖表庫
     { path: "/product/:id", name: "product-detail", component: () => import("@/views/ProductDetailView.vue") },
     { path: "/watchlist", name: "watchlist", component: () => import("@/views/WatchlistView.vue") },
+    { path: "/per-gb", name: "per-gb", component: () => import("@/views/PerGbTrendView.vue") },
     { path: "/compare", name: "compare", component: () => import("@/views/CompareView.vue") },
   ],
 })

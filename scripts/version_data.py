@@ -364,6 +364,144 @@ def write_trends(api_dir: Path, trends: dict[str, list[list]]) -> None:
             encoding="utf-8")
 
 
+_CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|T|GB|G)", re.IGNORECASE)
+
+_SSD_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("pcie5", "PCIe 5.0", re.compile(r"Gen\s*5|PCIe\s*5\.0", re.IGNORECASE)),
+    ("pcie4", "PCIe 4.0", re.compile(r"Gen\s*4|PCIe\s*4\.0", re.IGNORECASE)),
+    ("pcie3", "PCIe 3.0", re.compile(r"Gen\s*3|PCIe\s*3\.0", re.IGNORECASE)),
+    ("sata", "SATA", re.compile(r"SATA", re.IGNORECASE)),
+)
+
+
+def parse_capacity_gb(value: Any) -> float | None:
+    """容量字串／數字 → GB（TB 以 1024 GB 換算）；無法解析 → None。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    m = _CAPACITY_RE.search(value)
+    if not m:
+        return None
+    num = float(m.group(1))
+    if num <= 0:
+        return None
+    return num * 1024 if m.group(2).upper().startswith("T") else num
+
+
+def _item_capacity_gb(item: dict) -> float | None:
+    """商品容量（GB）：優先結構化 extra，缺值則由品名 fallback 解析。"""
+    spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+    extra = spec.get("extra") if isinstance(spec.get("extra"), dict) else {}
+    for key in ("ram_gb", "capacity_gb"):
+        cap = parse_capacity_gb(extra.get(key))
+        if cap is not None:
+            return cap
+    cap = parse_capacity_gb(extra.get("capacity"))
+    if cap is not None:
+        return cap
+    name = item.get("name")
+    return parse_capacity_gb(name) if isinstance(name, str) else None
+
+
+def _ssd_group(item: dict) -> tuple[str, str]:
+    text = f"{item.get('subcategory') or ''} {item.get('name') or ''}"
+    for gid, label, pattern in _SSD_GROUPS:
+        if pattern.search(text):
+            return gid, label
+    return "other", "其他"
+
+
+def _mean_pg_series(buckets: dict[str, dict[str, list[float]]],
+                    labels: dict[str, str] | None = None) -> list[dict]:
+    """{group: {date: [per_gb...]}} → 依日期升冪的平均每 GB 價格序列（小數 2 位）。"""
+    series: list[dict] = []
+    for gid, by_day in buckets.items():
+        points = [
+            [date, round(sum(vals) / len(vals), 2)]
+            for date, vals in sorted(by_day.items())
+            if vals
+        ]
+        if points:
+            series.append({
+                "id": gid,
+                "label": (labels or {}).get(gid, gid),
+                "points": points,
+            })
+    return series
+
+
+def build_per_gb(categories: list[tuple[str, str, list]],
+                 trends: dict[str, list[list]], crawled_at: str | None = None) -> dict:
+    """每 GB 平均價格序列（記憶體 / HDD / SSD）。
+
+    每商品每日取一價（沿用 build_trends 完整歷史），除以該商品容量（GB）後
+    對當日所有有效商品取算術平均。只計 first_seen <= date <= last_seen。
+    SSD 依 PCIe 世代 / SATA 分組（每 GB 單價差異大：SATA > Gen4 > Gen3）。
+    """
+    by_g = {g: (name, items) for g, name, items in categories}
+    specs = (
+        ("memory", "記憶體", "g6", False),
+        ("hdd", "HDD", "g8", False),
+        ("ssd", "SSD", "g7", True),
+    )
+    out_categories: list[dict] = []
+    for cid, label, g, split_ssd in specs:
+        _name, items = by_g.get(g, (label, []))
+        buckets: dict[str, dict[str, list[float]]] = {}
+        labels: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            iid = item.get("id")
+            hist = trends.get(iid) if isinstance(iid, str) else None
+            cap = _item_capacity_gb(item)
+            if not hist or cap is None or cap <= 0:
+                continue
+            if split_ssd:
+                gid, glabel = _ssd_group(item)
+            else:
+                gid, glabel = "all", "平均"
+            labels[gid] = glabel
+            bucket = buckets.setdefault(gid, {})
+            first = item.get("first_seen")
+            last = item.get("last_seen")
+            for point in hist:
+                if not isinstance(point, list) or len(point) < 2:
+                    continue
+                day, price = point[0], point[1]
+                if not isinstance(day, str) or not isinstance(price, (int, float)):
+                    continue
+                if price <= 0:
+                    continue
+                if isinstance(first, str) and day < first:
+                    continue
+                if isinstance(last, str) and day > last:
+                    continue
+                bucket.setdefault(day, []).append(price / cap)
+        if split_ssd:
+            ordered = {gid: buckets[gid] for gid, _, _ in _SSD_GROUPS if gid in buckets}
+            for gid in buckets:
+                if gid not in ordered:
+                    ordered[gid] = buckets[gid]
+            series = _mean_pg_series(ordered, labels)
+        else:
+            series = _mean_pg_series(buckets, labels)
+        out_categories.append({"id": cid, "label": label, "series": series})
+    return {
+        "crawled_at": crawled_at,
+        "unit": "TWD/GB",
+        "categories": out_categories,
+    }
+
+
+def write_per_gb(api_dir: Path, payload: dict) -> None:
+    """寫 api/per_gb.json（compact；無異動時呼叫端不寫）。"""
+    (api_dir / "per_gb.json").write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8")
+
+
 def mirror_daily(data_dir: Path, api_dir: Path) -> None:
     """鏡像 data/daily → api/daily（byte 一致；僅寫新增或內容不同的檔）。"""
     for path in _daily_paths(data_dir):
@@ -492,6 +630,7 @@ def build_index(data_dir: Path, meta: dict,
         "categories": cat_meta,
         "daily_files": daily_files,
         "trends_prefix": "api/trends/",
+        "per_gb_url": "api/per_gb.json",
     }
 
 
@@ -548,7 +687,12 @@ def main(argv: list[str] | None = None) -> int:
     #              ② 任一分類檔與 api/items/{g}.json 有異動（canonical）
     #              ③ data/checkpoints/ 有新 checkpoint（008：需 commit 新 checkpoint）
     new_daily = [p for p in daily_paths if not (api_dir / "daily" / p.name).exists()]
-    changed = bool(new_daily) or items_changed(api_dir, categories) or checkpoints_changed(data_dir)
+    changed = (
+        bool(new_daily)
+        or items_changed(api_dir, categories)
+        or checkpoints_changed(data_dir)
+        or not (api_dir / "per_gb.json").exists()
+    )
 
     if changed:
         api_dir.mkdir(parents=True, exist_ok=True)
@@ -561,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
         write_items(api_dir, categories, trends=built_trends)
         # 2) api/daily：鏡像 data/daily（有新增/更新才寫）
         mirror_daily(data_dir, api_dir)
+        # 3) api/per_gb.json：記憶體/HDD/SSD 每 GB 平均價格走勢（衍生）
+        write_per_gb(api_dir, build_per_gb(categories, built_trends, meta.get("crawled_at")))
         # 4) api/index.json：目錄入口（categories[] + daily_files[] + trends_prefix；
         #    不再含 latest/latest_file）
         write_index(api_dir, data_dir, meta, categories)
